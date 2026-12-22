@@ -151,3 +151,37 @@ def test_reject_decision_never_enters_verified_export(client):
     assert rejected.json()["status"] == "rejected"
     exported = client.get("/api/expert/export.csv", headers=headers("expert", "expert-2"))
     assert list(csv.DictReader(io.StringIO(exported.text))) == []
+
+
+def test_guidance_endpoint_suppresses_low_confidence(client):
+    response = client.get("/api/guidance/Brown%20Spot?confidence=0.899", headers=headers())
+    assert response.status_code == 200
+    assert response.json()["status"] == "low_confidence"
+    assert response.json()["sources"] == []
+
+
+def test_guidance_endpoint_fails_closed_without_reviewed_sources(client):
+    response = client.get("/api/guidance/Brown%20Spot?confidence=0.99", headers=headers())
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_reviewed_evidence"
+    assert response.json()["sources"] == []
+
+
+def test_maps_config_never_requires_client_to_guess_key(client, monkeypatch):
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    response = client.get("/api/maps-config", headers=headers())
+    assert response.status_code == 200
+    assert response.json()["google_maps_api_key"] == ""
+
+
+def test_soil_endpoint_rejects_invalid_coordinates(client):
+    response = client.get("/api/regional/soil?latitude=91&longitude=77", headers=headers())
+    assert response.status_code == 422
+
+
+def test_content_gate_fails_closed_without_separate_detector(client, monkeypatch):
+    from PIL import Image
+    monkeypatch.delenv("CROP_CONTENT_CHECKPOINT", raising=False)
+    with pytest.raises(api.HTTPException) as error:
+        api.verify_crop_content(Image.new("RGB", (64, 64), "green"))
+    assert error.value.status_code == 503
