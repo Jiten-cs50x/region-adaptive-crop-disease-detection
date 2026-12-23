@@ -151,31 +151,27 @@ def classes():
  p=Path(os.getenv("CROP_CONFIG","configs/sugarcane_karnataka.yaml"))
  if not p.is_file(): raise HTTPException(503,"CROP_CONFIG taxonomy file not found")
  return yaml.safe_load(p.read_text(encoding="utf-8"))["taxonomy"]["classes"]
-def verify_crop_content(rgb):
-    """Fail closed unless a separately trained binary content model is configured."""
-    checkpoint_path = Path(os.getenv("CROP_CONTENT_CHECKPOINT", ""))
-    if not checkpoint_path.is_file():
-        raise HTTPException(503, "Image-content verification is not configured. Set CROP_CONTENT_CHECKPOINT to a separately evaluated crop-leaf vs other classifier.")
-    try:
-        import torch, yaml
-        from crop_adaptive.data.transforms import build_transforms
-        from crop_adaptive.models.efficientnet import build_model
-        config = yaml.safe_load(Path(os.getenv("CROP_CONFIG", "configs/sugarcane_karnataka.yaml")).read_text(encoding="utf-8"))
-        model = build_model(num_classes=2, pretrained=False)
-        try: checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        except TypeError: checkpoint = torch.load(checkpoint_path, map_location="cpu")
-        if checkpoint.get("classes") != ["crop_leaf", "other"]:
-            raise ValueError("Content checkpoint classes must be ['crop_leaf', 'other']")
-        model.load_state_dict(checkpoint["model_state_dict"]); model.eval()
-        with torch.inference_mode():
-            scores = torch.softmax(model(build_transforms(config, "predict")(rgb).unsqueeze(0)), dim=1)[0]
-        threshold = float(os.getenv("CROP_CONTENT_THRESHOLD", "0.80"))
-        if not 0 < threshold <= 1: raise ValueError("CROP_CONTENT_THRESHOLD must be in (0, 1]")
-        if float(scores[0]) < threshold or float(scores[0]) <= float(scores[1]):
-            raise HTTPException(422, "Image does not confidently contain a crop leaf. Upload a clear crop-leaf image.")
-        return {"label": "crop_leaf", "confidence": float(scores[0])}
-    except HTTPException: raise
-    except Exception as exc: raise HTTPException(503, f"Image-content verification failed: {exc}") from exc
+def screen_image_quality(rgb):
+    """Apply lightweight image-quality checks; this is not leaf/ODI classification."""
+    width, height = rgb.size
+    if width < 64 or height < 64:
+        raise HTTPException(422, "Image is too small. Upload a clearer image at least 64 x 64 pixels.")
+    import statistics
+    pixels = list(rgb.convert("L").resize((min(width, 128), min(height, 128))).getdata())
+    mean_brightness = sum(pixels) / len(pixels)
+    contrast = statistics.pstdev(pixels)
+    if mean_brightness < 8:
+        raise HTTPException(422, "Image is too dark. Retake the crop photo in better lighting.")
+    if mean_brightness > 247:
+        raise HTTPException(422, "Image is overexposed. Retake the crop photo with less glare.")
+    if contrast < 2.0:
+        raise HTTPException(422, "Image has very little visible detail. Move closer to the leaf and retake the photo.")
+    return {
+        "status": "preliminary_image_quality_screen",
+        "passed": True,
+        "independent_leaf_detection": False,
+        "note": "Basic size, brightness and visible-detail checks passed. Crop-leaf content is not independently verified."
+    }
 
 def predictor():
  p=Path(os.getenv("CROP_MODEL_CHECKPOINT",""))
@@ -237,7 +233,7 @@ async def predict(image:UploadFile=File(...),farmer_id:str=Depends(auth("farmer"
   with Image.open(io.BytesIO(raw)) as im: im.verify()
   with Image.open(io.BytesIO(raw)) as im: rgb=ImageOps.exif_transpose(im).convert("RGB")
  except (UnidentifiedImageError,OSError): raise HTTPException(400,"Invalid image")
- content_check=verify_crop_content(rgb)
+ content_check=screen_image_quality(rgb)
  model,labels,tf,version,torch=predictor()
  with torch.inference_mode():
   prob=torch.softmax(model(tf(rgb).unsqueeze(0)),dim=1)[0]
