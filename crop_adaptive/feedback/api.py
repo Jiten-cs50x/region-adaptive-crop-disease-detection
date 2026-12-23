@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, FileResponse, Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+from crop_adaptive.feedback.services import confidence_result, explain_prediction, load_guidance, query_soilgrids
 
 ROOT=Path(os.getenv("CROP_FEEDBACK_HOME","runs/feedback")).resolve()
 UPLOADS=ROOT/"uploads"; DB_PATH=ROOT/"feedback.sqlite3"
@@ -150,6 +151,32 @@ def classes():
  p=Path(os.getenv("CROP_CONFIG","configs/sugarcane_karnataka.yaml"))
  if not p.is_file(): raise HTTPException(503,"CROP_CONFIG taxonomy file not found")
  return yaml.safe_load(p.read_text(encoding="utf-8"))["taxonomy"]["classes"]
+def verify_crop_content(rgb):
+    """Fail closed unless a separately trained binary content model is configured."""
+    checkpoint_path = Path(os.getenv("CROP_CONTENT_CHECKPOINT", ""))
+    if not checkpoint_path.is_file():
+        raise HTTPException(503, "Image-content verification is not configured. Set CROP_CONTENT_CHECKPOINT to a separately evaluated crop-leaf vs other classifier.")
+    try:
+        import torch, yaml
+        from crop_adaptive.data.transforms import build_transforms
+        from crop_adaptive.models.efficientnet import build_model
+        config = yaml.safe_load(Path(os.getenv("CROP_CONFIG", "configs/sugarcane_karnataka.yaml")).read_text(encoding="utf-8"))
+        model = build_model(num_classes=2, pretrained=False)
+        try: checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        except TypeError: checkpoint = torch.load(checkpoint_path, map_location="cpu")
+        if checkpoint.get("classes") != ["crop_leaf", "other"]:
+            raise ValueError("Content checkpoint classes must be ['crop_leaf', 'other']")
+        model.load_state_dict(checkpoint["model_state_dict"]); model.eval()
+        with torch.inference_mode():
+            scores = torch.softmax(model(build_transforms(config, "predict")(rgb).unsqueeze(0)), dim=1)[0]
+        threshold = float(os.getenv("CROP_CONTENT_THRESHOLD", "0.80"))
+        if not 0 < threshold <= 1: raise ValueError("CROP_CONTENT_THRESHOLD must be in (0, 1]")
+        if float(scores[0]) < threshold or float(scores[0]) <= float(scores[1]):
+            raise HTTPException(422, "Image does not confidently contain a crop leaf. Upload a clear crop-leaf image.")
+        return {"label": "crop_leaf", "confidence": float(scores[0])}
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(503, f"Image-content verification failed: {exc}") from exc
+
 def predictor():
  p=Path(os.getenv("CROP_MODEL_CHECKPOINT",""))
  if not p.is_file(): raise HTTPException(503,"Set CROP_MODEL_CHECKPOINT to enable inference")
@@ -181,6 +208,24 @@ class Review(BaseModel):
 def health(): return {"status":"ok","database":str(DB_PATH)}
 @app.get("/api/taxonomy")
 def taxonomy(): return {"classes":classes()}
+
+@app.get("/api/maps-config")
+def maps_config(_=Depends(auth("farmer"))):
+ return {"google_maps_api_key":os.getenv("GOOGLE_MAPS_API_KEY","")}
+
+@app.get("/api/regional/soil")
+async def regional_soil(latitude:float,longitude:float,_=Depends(auth("farmer"))):
+ try: return await query_soilgrids(latitude,longitude)
+ except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+ except RuntimeError as exc: raise HTTPException(503,str(exc)) from exc
+
+@app.get("/api/guidance/{label}")
+async def guidance(label:str,confidence:float,_=Depends(auth("farmer"))):
+ if not 0<=confidence<=1: raise HTTPException(422,"confidence must be between 0 and 1")
+ if confidence<0.90:
+  return {"status":"low_confidence","label":label,"confidence":confidence,
+   "explanation":"The model is not sufficiently confident. Retake the image in better lighting or request expert review.","sources":[]}
+ return await explain_prediction(label,confidence,load_guidance())
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTMLResponse((Path(__file__).with_name("dashboard.html")).read_text(encoding="utf-8"))
 @app.post("/api/predictions")
@@ -192,10 +237,15 @@ async def predict(image:UploadFile=File(...),farmer_id:str=Depends(auth("farmer"
   with Image.open(io.BytesIO(raw)) as im: im.verify()
   with Image.open(io.BytesIO(raw)) as im: rgb=ImageOps.exif_transpose(im).convert("RGB")
  except (UnidentifiedImageError,OSError): raise HTTPException(400,"Invalid image")
+ content_check=verify_crop_content(rgb)
  model,labels,tf,version,torch=predictor()
  with torch.inference_mode():
-  prob=torch.softmax(model(tf(rgb).unsqueeze(0)),dim=1)[0]; conf,idx=prob.max(0)
- label=labels[int(idx)]; digest=hashlib.sha256(raw).hexdigest(); pid=str(uuid.uuid4()); path=UPLOADS/(pid+".jpg")
+  prob=torch.softmax(model(tf(rgb).unsqueeze(0)),dim=1)[0]
+ ranked=torch.topk(prob,k=min(3,len(labels)))
+ predictions=[{"label":labels[int(i)],"confidence":float(score)} for score,i in zip(ranked.values,ranked.indices)]
+ conf=ranked.values[0]; label=predictions[0]["label"]
+ decision=confidence_result([float(x) for x in prob],labels)
+ digest=hashlib.sha256(raw).hexdigest(); pid=str(uuid.uuid4()); path=UPLOADS/(pid+".jpg")
  rgb.save(path,"JPEG",quality=92)
  try:
   with db() as c:
@@ -203,7 +253,10 @@ async def predict(image:UploadFile=File(...),farmer_id:str=Depends(auth("farmer"
    c.execute("INSERT INTO audit_log(actor_id,action,object_id,details,created_at) VALUES(?,?,?,?,?)",(farmer_id,"prediction_created",pid,label,now()))
  except sqlite3.IntegrityError:
   path.unlink(missing_ok=True); raise HTTPException(409,"This image has already been submitted")
- return {"id":pid,"predicted_label":label,"confidence":float(conf),"model_version":version}
+ return {"id":pid,"predicted_label":label,"confidence":float(conf),"predictions":predictions,
+  "confidence_threshold":decision["confidence_threshold"],"is_confident":decision["is_confident"],
+  "guidance_eligible":decision["guidance_eligible"],"message":decision["message"],
+  "content_check":content_check,"model_version":version}
 @app.post("/api/predictions/{pid}/feedback")
 def correct(pid:str,payload:Correction,farmer_id:str=Depends(auth("farmer"))):
  if payload.suggested_label not in classes(): raise HTTPException(422,"Label not in configured taxonomy")
