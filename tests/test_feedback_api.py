@@ -117,9 +117,42 @@ def test_prediction_upload_runs_inference_and_rejects_duplicate(client,monkeypat
  class StubModel:
   def __call__(self,batch): return torch.tensor([[0.1,0.9]])
  monkeypatch.setattr(api,"predictor",lambda:(StubModel(),["Healthy","Brown Spot"],lambda image:torch.zeros((3,224,224)),"test-checkpoint",torch))
+ monkeypatch.setattr(api,"verify_crop_content",lambda image:{"label":"crop_leaf","confidence":0.99})
  image_bytes=io.BytesIO();Image.new("RGB",(80,80),"green").save(image_bytes,format="PNG");payload=image_bytes.getvalue()
  h=headers(client)
  first=client.post("/api/predictions",headers=h,files={"image":("leaf.png",payload,"image/png")})
  assert first.status_code==200 and first.json()["predicted_label"]=="Brown Spot"
  duplicate=client.post("/api/predictions",headers=h,files={"image":("leaf.png",payload,"image/png")})
  assert duplicate.status_code==409
+
+def test_regional_endpoints_require_farmer_session_and_validate_coordinates(client,monkeypatch):
+ assert client.get("/api/maps-config").status_code==401
+ h=headers(client)
+ monkeypatch.delenv("GOOGLE_MAPS_API_KEY",raising=False)
+ maps=client.get("/api/maps-config",headers=h)
+ assert maps.status_code==200 and maps.json()["google_maps_api_key"]==""
+ assert client.get("/api/regional/soil?latitude=91&longitude=77",headers=h).status_code==422
+
+def test_guidance_is_suppressed_below_confidence_threshold(client):
+ h=headers(client)
+ response=client.get("/api/guidance/Brown%20Spot?confidence=0.899",headers=h)
+ assert response.status_code==200
+ assert response.json()["status"]=="low_confidence"
+ assert response.json()["sources"]==[]
+
+def test_guidance_requires_reviewed_https_evidence(client,tmp_path,monkeypatch):
+ import json
+ guidance=tmp_path/"guidance.json"
+ guidance.write_text(json.dumps({"Brown Spot":{"summary":"Reviewed summary","management":["Consult local extension guidance."],"sources":[{"title":"Trusted source","url":"https://example.org/source"}]}}),encoding="utf-8")
+ monkeypatch.setenv("CROP_GUIDANCE_FILE",str(guidance))
+ response=client.get("/api/guidance/Brown%20Spot?confidence=0.99",headers=headers(client))
+ assert response.status_code==200
+ assert response.json()["status"]=="evidence_backed"
+ assert response.json()["sources"][0]["url"].startswith("https://")
+
+def test_prediction_content_gate_fails_closed_without_separate_detector(client,monkeypatch):
+ from PIL import Image
+ monkeypatch.delenv("CROP_CONTENT_CHECKPOINT",raising=False)
+ with pytest.raises(api.HTTPException) as error:
+  api.verify_crop_content(Image.new("RGB",(64,64),"green"))
+ assert error.value.status_code==503
