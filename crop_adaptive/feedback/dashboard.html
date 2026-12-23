@@ -63,7 +63,7 @@ textarea{min-height:90px;resize:vertical}input[type=file]{padding:10px;backgroun
 <section id="farmerApp" class="hidden">
 <div class="toolbar"><div><div class="eyebrow">Farmer workspace</div><h1 style="font-size:30px">Your crop health</h1><p>Check a leaf and keep track of your cases.</p></div><div class="actions"><span class="pill">Farmer access</span><button class="secondary" onclick="home()">Switch workspace</button></div></div>
 <div class="grid">
-<div class="panel"><h2>Analyze a leaf image</h2><p class="muted">Use a clear, well-lit photo showing the affected leaf.</p>
+<div class="panel"><h2>Analyze a leaf image</h2><p class="muted">Use a clear, well-lit photo showing the affected leaf. Basic image-quality checks run before prediction; they do not independently verify leaf content.</p>
 <div class="field"><label for="photo">Choose crop image</label><input id="photo" type="file" accept="image/jpeg,image/png,image/webp"></div>
 <button class="primary" id="predictBtn" onclick="predict()">Analyze image</button><div id="result"></div></div>
 <div class="panel"><h2>How it works</h2><div class="case"><h3>1. Upload</h3><p class="muted">Submit a JPEG, PNG or WebP image (up to 10 MB).</p></div><div class="case"><h3>2. Review prediction</h3><p class="muted">The model returns a predicted class and confidence score. This is an AI prediction, not a confirmed diagnosis.</p></div><div class="case"><h3>3. Expert verification</h3><p class="muted">If you suggest a correction, an expert must review it before it becomes verified feedback.</p></div></div>
