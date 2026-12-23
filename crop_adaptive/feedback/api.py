@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, FileResponse, Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+from crop_adaptive.feedback.services import confidence_result, explain_prediction, load_guidance, query_soilgrids
 
 ROOT=Path(os.getenv("CROP_FEEDBACK_HOME","runs/feedback")).resolve()
 UPLOADS=ROOT/"uploads"; DB_PATH=ROOT/"feedback.sqlite3"
@@ -150,6 +151,28 @@ def classes():
  p=Path(os.getenv("CROP_CONFIG","configs/sugarcane_karnataka.yaml"))
  if not p.is_file(): raise HTTPException(503,"CROP_CONFIG taxonomy file not found")
  return yaml.safe_load(p.read_text(encoding="utf-8"))["taxonomy"]["classes"]
+def screen_image_quality(rgb):
+    """Apply lightweight image-quality checks; this is not leaf/ODI classification."""
+    width, height = rgb.size
+    if width < 64 or height < 64:
+        raise HTTPException(422, "Image is too small. Upload a clearer image at least 64 x 64 pixels.")
+    import statistics
+    pixels = list(rgb.convert("L").resize((min(width, 128), min(height, 128))).getdata())
+    mean_brightness = sum(pixels) / len(pixels)
+    contrast = statistics.pstdev(pixels)
+    if mean_brightness < 8:
+        raise HTTPException(422, "Image is too dark. Retake the crop photo in better lighting.")
+    if mean_brightness > 247:
+        raise HTTPException(422, "Image is overexposed. Retake the crop photo with less glare.")
+    if contrast < 2.0:
+        raise HTTPException(422, "Image has very little visible detail. Move closer to the leaf and retake the photo.")
+    return {
+        "status": "preliminary_image_quality_screen",
+        "passed": True,
+        "independent_leaf_detection": False,
+        "note": "Basic size, brightness and visible-detail checks passed. Crop-leaf content is not independently verified."
+    }
+
 def predictor():
  p=Path(os.getenv("CROP_MODEL_CHECKPOINT",""))
  if not p.is_file(): raise HTTPException(503,"Set CROP_MODEL_CHECKPOINT to enable inference")
@@ -181,6 +204,24 @@ class Review(BaseModel):
 def health(): return {"status":"ok","database":str(DB_PATH)}
 @app.get("/api/taxonomy")
 def taxonomy(): return {"classes":classes()}
+
+@app.get("/api/maps-config")
+def maps_config(_=Depends(auth("farmer"))):
+ return {"google_maps_api_key":os.getenv("GOOGLE_MAPS_API_KEY","")}
+
+@app.get("/api/regional/soil")
+async def regional_soil(latitude:float,longitude:float,_=Depends(auth("farmer"))):
+ try: return await query_soilgrids(latitude,longitude)
+ except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+ except RuntimeError as exc: raise HTTPException(503,str(exc)) from exc
+
+@app.get("/api/guidance/{label}")
+async def guidance(label:str,confidence:float,_=Depends(auth("farmer"))):
+ if not 0<=confidence<=1: raise HTTPException(422,"confidence must be between 0 and 1")
+ if confidence<0.90:
+  return {"status":"low_confidence","label":label,"confidence":confidence,
+   "explanation":"The model is not sufficiently confident. Retake the image in better lighting or request expert review.","sources":[]}
+ return await explain_prediction(label,confidence,load_guidance())
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTMLResponse((Path(__file__).with_name("dashboard.html")).read_text(encoding="utf-8"))
 @app.post("/api/predictions")
@@ -192,10 +233,15 @@ async def predict(image:UploadFile=File(...),farmer_id:str=Depends(auth("farmer"
   with Image.open(io.BytesIO(raw)) as im: im.verify()
   with Image.open(io.BytesIO(raw)) as im: rgb=ImageOps.exif_transpose(im).convert("RGB")
  except (UnidentifiedImageError,OSError): raise HTTPException(400,"Invalid image")
+ content_check=screen_image_quality(rgb)
  model,labels,tf,version,torch=predictor()
  with torch.inference_mode():
-  prob=torch.softmax(model(tf(rgb).unsqueeze(0)),dim=1)[0]; conf,idx=prob.max(0)
- label=labels[int(idx)]; digest=hashlib.sha256(raw).hexdigest(); pid=str(uuid.uuid4()); path=UPLOADS/(pid+".jpg")
+  prob=torch.softmax(model(tf(rgb).unsqueeze(0)),dim=1)[0]
+ ranked=torch.topk(prob,k=min(3,len(labels)))
+ predictions=[{"label":labels[int(i)],"confidence":float(score)} for score,i in zip(ranked.values,ranked.indices)]
+ conf=ranked.values[0]; label=predictions[0]["label"]
+ decision=confidence_result([float(x) for x in prob],labels)
+ digest=hashlib.sha256(raw).hexdigest(); pid=str(uuid.uuid4()); path=UPLOADS/(pid+".jpg")
  rgb.save(path,"JPEG",quality=92)
  try:
   with db() as c:
@@ -203,7 +249,10 @@ async def predict(image:UploadFile=File(...),farmer_id:str=Depends(auth("farmer"
    c.execute("INSERT INTO audit_log(actor_id,action,object_id,details,created_at) VALUES(?,?,?,?,?)",(farmer_id,"prediction_created",pid,label,now()))
  except sqlite3.IntegrityError:
   path.unlink(missing_ok=True); raise HTTPException(409,"This image has already been submitted")
- return {"id":pid,"predicted_label":label,"confidence":float(conf),"model_version":version}
+ return {"id":pid,"predicted_label":label,"confidence":float(conf),"predictions":predictions,
+  "confidence_threshold":decision["confidence_threshold"],"is_confident":decision["is_confident"],
+  "guidance_eligible":decision["guidance_eligible"],"message":decision["message"],
+  "content_check":content_check,"model_version":version}
 @app.post("/api/predictions/{pid}/feedback")
 def correct(pid:str,payload:Correction,farmer_id:str=Depends(auth("farmer"))):
  if payload.suggested_label not in classes(): raise HTTPException(422,"Label not in configured taxonomy")
