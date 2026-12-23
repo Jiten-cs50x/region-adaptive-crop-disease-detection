@@ -117,7 +117,7 @@ def test_prediction_upload_runs_inference_and_rejects_duplicate(client,monkeypat
  class StubModel:
   def __call__(self,batch): return torch.tensor([[0.1,0.9]])
  monkeypatch.setattr(api,"predictor",lambda:(StubModel(),["Healthy","Brown Spot"],lambda image:torch.zeros((3,224,224)),"test-checkpoint",torch))
- monkeypatch.setattr(api,"verify_crop_content",lambda image:{"label":"crop_leaf","confidence":0.99})
+ monkeypatch.setattr(api,"screen_image_quality",lambda image:{"status":"preliminary_image_quality_screen","passed":True,"independent_leaf_detection":False})
  image_bytes=io.BytesIO();Image.new("RGB",(80,80),"green").save(image_bytes,format="PNG");payload=image_bytes.getvalue()
  h=headers(client)
  first=client.post("/api/predictions",headers=h,files={"image":("leaf.png",payload,"image/png")})
@@ -150,9 +150,19 @@ def test_guidance_requires_reviewed_https_evidence(client,tmp_path,monkeypatch):
  assert response.json()["status"]=="evidence_backed"
  assert response.json()["sources"][0]["url"].startswith("https://")
 
-def test_prediction_content_gate_fails_closed_without_separate_detector(client,monkeypatch):
- from PIL import Image
- monkeypatch.delenv("CROP_CONTENT_CHECKPOINT",raising=False)
+def test_image_quality_screen_accepts_clear_image_without_claiming_leaf_detection():
+ image=Image.new("RGB",(160,160),"green")
+ # Add visible tonal variation so the preliminary detail check can pass.
+ for x in range(160):
+  for y in range(160):
+   image.putpixel((x,y),(40+x//2,90+y//3,35))
+ result=api.screen_image_quality(image)
+ assert result["passed"] is True
+ assert result["independent_leaf_detection"] is False
+
+@pytest.mark.parametrize("size,color", [((32,32),"green"),((160,160),"black"),((160,160),"white"),((160,160),"green")])
+def test_image_quality_screen_rejects_unusable_images(size,color):
+ image=Image.new("RGB",size,color)
  with pytest.raises(api.HTTPException) as error:
-  api.verify_crop_content(Image.new("RGB",(64,64),"green"))
- assert error.value.status_code==503
+  api.screen_image_quality(image)
+ assert error.value.status_code==422
